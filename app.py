@@ -1,43 +1,51 @@
-import streamlit as st
-import numpy as np
-import pickle
 import os
+import pickle
+
+import numpy as np
+import streamlit as st
 from PIL import Image, ImageOps
 from google import genai
 from google.genai import types
 
-# Set page config
-st.set_page_config(page_title="Digit Recognition App", page_icon="🔢", layout="centered")
+# ---------------- EDIT THESE TO MATCH YOUR TRAINING ----------------
+MODEL_PATH = "classifier (2).pkl"
 
-# Custom CSS for better styling
+# Class names in the SAME ORDER as during training, e.g. ["Acne", "Eczema", ...]
+# With Keras flow_from_directory, check train_generator.class_indices
+CLASS_NAMES = []
+
+# Pixel scaling used in training: "0-1", "0-255" or "-1-1"
+SCALING = "0-1"
+
+DEFAULT_SIZE = (224, 224)   # used only if the model does not report its input size
+# -------------------------------------------------------------------
+
+st.set_page_config(page_title="Skin Disease Detection", page_icon="🩺", layout="centered")
+
 st.markdown("""
 <style>
     .hero {
-        text-align: center;
-        padding: 2rem 1rem;
-        border-radius: 20px;
-        background: linear-gradient(135deg, #0f2027 0%, #203a43 50%, #2c5364 100%);
-        color: white;
-        margin-bottom: 1.5rem;
+        padding: 1.75rem 1.5rem;
+        border-radius: 16px;
+        background: #234e52;
+        margin-bottom: 1rem;
     }
-    .hero h1 { color: white; font-size: 2.4rem; margin: 0; padding: 0; }
-    .hero p { color: #cfe8ef; margin: 0.5rem 0 0 0; }
+    .hero h1 { color: #ffffff; font-size: 2.1rem; margin: 0; padding: 0; }
+    .hero p { color: #d5ecea; margin: 0.5rem 0 0 0; }
     .result-box {
-        padding: 1.5rem;
-        background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
-        color: white;
-        border-radius: 20px;
-        text-align: center;
+        padding: 1.25rem 1.5rem;
+        border-left: 6px solid #c96f5a;
+        border-radius: 8px;
+        background: rgba(201, 111, 90, 0.12);
         margin: 1rem 0;
-        box-shadow: 0 8px 24px rgba(17, 153, 142, 0.35);
     }
-    .digit { font-size: 7rem; font-weight: 800; line-height: 1.1; }
+    .disease { font-size: 2rem; font-weight: 700; }
 </style>
 """, unsafe_allow_html=True)
 
 
 def get_default_api_key():
-    """Safely fetch GEMINI_API_KEY from Streamlit secrets or environment variables"""
+    """Fetch GEMINI_API_KEY from Streamlit secrets or environment variables"""
     try:
         if "GEMINI_API_KEY" in st.secrets:
             return st.secrets["GEMINI_API_KEY"]
@@ -46,198 +54,195 @@ def get_default_api_key():
     return os.getenv("GEMINI_API_KEY", "")
 
 
-# Cache the model loading
 @st.cache_resource
 def load_model():
-    """Load the trained digit classification model"""
-    model_path = 'cnn.pkl'
+    """Load the trained skin disease model"""
     try:
-        with open(model_path, 'rb') as file:
+        with open(MODEL_PATH, "rb") as file:
             return pickle.load(file)
     except FileNotFoundError:
-        st.error(f"❌ Model file '{model_path}' not found. Please ensure the file exists.")
+        st.error(f"❌ Model file '{MODEL_PATH}' not found.")
     except Exception as e:
         st.error(f"❌ Error loading model: {e}")
     return None
 
 
-def is_handwritten_digit(uploaded_file, api_key):
-    """Use Gemini AI to verify whether the image contains a single handwritten digit"""
+def is_skin_image(uploaded_file, api_key):
+    """Use Gemini to check that the photo is a close-up of human skin"""
     try:
         client = genai.Client(api_key=api_key)
-        mime_type = uploaded_file.type or "image/jpeg"
-
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=[
-                types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type=mime_type),
-                (
-                    "Does this image show exactly one handwritten or printed digit from 0 to 9? "
-                    "Reply with ONLY 'YES' or 'NO'. If it shows several digits, letters, "
-                    "a normal photo or a document, reply 'NO'."
-                )
-            ]
+                types.Part.from_bytes(data=uploaded_file.getvalue(),
+                                      mime_type=uploaded_file.type or "image/jpeg"),
+                "Is this a clear close-up photo of human skin (healthy or with a "
+                "skin condition)? Reply with ONLY 'YES' or 'NO'.",
+            ],
         )
         return response.text.strip().upper().startswith("YES"), None
     except Exception as e:
         return False, str(e)
 
 
-def preprocess_image(uploaded_file, input_shape, transpose=False):
-    """Make a white-on-black digit, then match the model's input shape"""
+def load_image(uploaded_file):
     uploaded_file.seek(0)
-    img = Image.open(uploaded_file)
-    img = ImageOps.exif_transpose(img)          # fix rotation of phone photos
-
-    # Transparent PNG: paste on white, otherwise the background turns black
-    img = img.convert('RGBA')
-    white = Image.new('RGBA', img.size, (255, 255, 255, 255))
-    img = Image.alpha_composite(white, img).convert('L')   # grayscale
-
-    arr = np.array(img, dtype='float32')
-
-    # If the border is bright, the background is white, so invert
-    border = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]])
-    if np.median(border) > 127:
-        arr = 255 - arr
-        border = 255 - border
-
-    # Remove background noise and shadows
-    arr = np.clip(arr - np.median(border), 0, None)
-    if arr.max() < 30:                          # blank image
-        return None, None
-    arr[arr < 0.25 * arr.max()] = 0
-    arr = arr / arr.max() * 255
-
-    # Crop around the digit, resize to fit 24x24, then center on a 28x28 canvas
-    rows, cols = np.nonzero(arr)
-    crop = arr[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
-    digit = Image.fromarray(crop.astype('uint8'))
-    scale = 24 / max(digit.size)
-    new_size = (max(1, round(digit.width * scale)), max(1, round(digit.height * scale)))
-    digit = digit.resize(new_size, Image.LANCZOS)
-
-    canvas = Image.new('L', (28, 28), 0)
-    canvas.paste(digit, ((28 - digit.width) // 2, (28 - digit.height) // 2))
-
-    pixels = np.array(canvas, dtype='float32') / 255.0      # scale to 0-1
-    if transpose:                               # for models trained on raw EMNIST
-        pixels = pixels.T
-
-    # Match the model's input shape: (None, height, width, channels)
-    _, height, width, channels = input_shape
-    resized = Image.fromarray((pixels * 255).astype('uint8')).resize((width, height))
-    pixels = np.array(resized, dtype='float32') / 255.0
-    pixels = np.stack([pixels] * channels, axis=-1)     # repeat gray into each channel
-
-    return np.expand_dims(pixels, axis=0), canvas
+    img = ImageOps.exif_transpose(Image.open(uploaded_file))
+    return img.convert("RGB")
 
 
-def predict_digit(processed_image, classifier):
-    """Return (digit, confidence). Confidence is None if the model gives only the digit"""
-    result = np.asarray(classifier.predict(processed_image))
+def preprocess_image(img, model):
+    """Resize and scale the colour photo to match the model's input"""
+    shape = getattr(model, "input_shape", None)
+    n_features = getattr(model, "n_features_in_", None)
 
-    if result.size == 10:                       # 10 probabilities
-        return int(np.argmax(result)), float(np.max(result) * 100)
+    if shape is not None:                       # Keras: (None, H, W, C)
+        _, height, width, channels = shape
+    elif n_features:                            # scikit-learn: flat square image
+        channels = 3 if int((n_features / 3) ** 0.5) ** 2 * 3 == n_features else 1
+        height = width = int((n_features / channels) ** 0.5)
+    else:
+        (height, width), channels = DEFAULT_SIZE, 3
 
-    return int(result.ravel()[0]), None         # direct integer digit
+    resized = img.resize((width, height), Image.LANCZOS)
+    if channels == 1:
+        resized = resized.convert("L")
+    pixels = np.array(resized, dtype="float32")
+
+    if SCALING == "0-1":
+        pixels /= 255.0
+    elif SCALING == "-1-1":
+        pixels = pixels / 127.5 - 1.0
+
+    if channels == 1:
+        pixels = pixels[..., np.newaxis]
+    if shape is None and n_features:
+        return pixels.reshape(1, -1)
+    return pixels[np.newaxis, ...]
+
+
+def class_name(label):
+    """Turn a class index or label into a readable name"""
+    if isinstance(label, (int, np.integer)):
+        if 0 <= label < len(CLASS_NAMES):
+            return CLASS_NAMES[label]
+        return f"Class {label}"
+    return str(label)
+
+
+def predict(data, model):
+    """Return a list of (name, probability or None), best first"""
+    if hasattr(model, "predict_proba"):         # scikit-learn
+        probs = np.asarray(model.predict_proba(data))[0]
+        labels = list(model.classes_)
+    else:
+        result = np.asarray(model.predict(data)).ravel()
+        if result.size == 1:
+            value = result[0]
+            if result.dtype.kind == "f" and 0 <= value <= 1:   # sigmoid output
+                probs = np.array([1 - value, value])
+            else:                                              # label only
+                label = int(value) if result.dtype.kind in "iuf" else value
+                return [(class_name(label), None)]
+        else:
+            probs = result
+            if probs.min() < 0 or not np.isclose(probs.sum(), 1, atol=0.01):
+                exp = np.exp(probs - probs.max())              # logits to probabilities
+                probs = exp / exp.sum()
+        labels = list(range(len(probs)))
+
+    order = np.argsort(probs)[::-1]
+    return [(class_name(labels[i]), float(probs[i])) for i in order]
 
 
 def main():
-    """Main Streamlit app"""
-
     default_key = get_default_api_key()
     with st.sidebar:
         st.header("⚙️ Settings")
-        use_gemini = st.toggle("Verify image with Gemini", value=bool(default_key))
+        use_gemini = st.toggle("Check photo with Gemini", value=bool(default_key),
+                               help="Sends your photo to Google to confirm it shows skin.")
         api_key = default_key
-        if use_gemini:
-            if default_key:
-                st.success("✅ Gemini API Key loaded from secrets.")
-            else:
-                api_key = st.text_input("Gemini API Key", type="password")
-        transpose = st.toggle(
-            "Transpose input",
-            help="Turn ON if predictions are wrong and you trained on raw EMNIST without transposing."
-        )
+        if use_gemini and not default_key:
+            api_key = st.text_input("Gemini API Key", type="password")
 
     st.markdown("""
     <div class="hero">
-        <h1>🔢 Handwritten Digit Recognizer</h1>
-        <p>CNN trained on EMNIST &bull; Predicts digits 0 to 9</p>
+        <h1>🩺 Skin Disease Detection</h1>
+        <p>Upload a close-up skin photo for an AI screening estimate</p>
     </div>
     """, unsafe_allow_html=True)
 
-    classifier = load_model()
+    st.info("This is an educational project, not a medical diagnosis. "
+            "Please see a dermatologist about any skin concern.")
+
+    model = load_model()
 
     with st.expander("📋 Instructions"):
         st.write("""
-- Write **one** digit (0-9) with a dark pen on plain white paper.
-- Upload the image or take a photo with your camera.
-- The app resizes it to the CNN's input shape and predicts the digit.
+- Take a sharp, close-up photo of the affected skin in good light.
+- Keep the area in the centre and avoid filters.
+- Do not include your face or other identifying details if possible.
         """)
 
     upload_tab, camera_tab = st.tabs(["📁 Upload Image", "📷 Use Camera"])
     with upload_tab:
-        uploaded = st.file_uploader("Choose a digit image", type=['png', 'jpg', 'jpeg', 'jfif'])
+        uploaded = st.file_uploader("Choose a skin photo", type=["png", "jpg", "jpeg", "jfif"])
     with camera_tab:
-        # The camera starts only when the user asks for it
         photo = st.camera_input("Take a photo") if st.toggle("Turn on camera") else None
 
-    source = photo or uploaded                  # camera photo gets priority
+    source = photo or uploaded
 
     if source is not None:
-        col1, col2 = st.columns(2)
-        col1.image(source, caption="Your Image", width="stretch")
-        input_shape = getattr(classifier, 'input_shape', (None, 28, 28, 3))
-        processed, preview = preprocess_image(source, input_shape, transpose)
+        img = load_image(source)
+        st.image(img, caption="Your photo", width="stretch")
 
-        if processed is None:
-            st.warning("⚠️ No digit found. Please use an image with clear contrast.")
-            st.stop()
-
-        col2.image(preview.resize((280, 280), Image.NEAREST),
-                   caption="Processed digit", width="stretch")
-
-        if st.button("🚀 Predict Digit", type="primary", width="stretch"):
-            if classifier is None:
-                st.error("❌ Model not available. Please check if 'cnn.pkl' exists.")
+        if st.button("Analyze skin photo", type="primary", width="stretch"):
+            if model is None:
+                st.error("❌ Model not available.")
                 st.stop()
 
-            # Step 1: Gatekeeper check with Gemini AI
             if use_gemini:
                 if not api_key:
-                    st.warning("⚠️ Enter your Gemini API Key or turn off verification.")
+                    st.warning("⚠️ Enter your Gemini API Key or turn off the check.")
                     st.stop()
-                with st.spinner("🔍 Verifying the image..."):
-                    valid, error_msg = is_handwritten_digit(source, api_key)
-                if error_msg:
-                    st.error(f"❌ Gemini API Error: {error_msg}")
+                with st.spinner("Checking the photo..."):
+                    valid, error = is_skin_image(source, api_key)
+                if error:
+                    st.error(f"❌ Gemini API Error: {error}")
                     st.stop()
                 if not valid:
-                    st.error("🚫 Please upload an image of a single digit (0-9).")
+                    st.error("🚫 Please upload a clear close-up photo of skin.")
                     st.stop()
 
-            # Step 2: Run the CNN
             try:
-                with st.spinner("🔄 Recognizing..."):
-                    digit, confidence = predict_digit(processed, classifier)
+                with st.spinner("Analyzing..."):
+                    results = predict(preprocess_image(img, model), model)
             except Exception as e:
                 st.error(f"❌ Error making prediction: {e}")
                 st.stop()
 
+            name, prob = results[0]
             st.markdown(f"""
             <div class="result-box">
-                <div>Predicted Digit</div>
-                <div class="digit">{digit}</div>
+                <div>Most likely match</div>
+                <div class="disease">{name}</div>
             </div>
             """, unsafe_allow_html=True)
 
-            if confidence is not None:
-                st.progress(min(confidence / 100, 1.0), text=f"Confidence: {confidence:.1f}%")
+            if prob is not None:
+                for label, p in results[:3]:
+                    st.progress(min(p, 1.0), text=f"{label}: {p:.1%}")
+                if prob < 0.6:
+                    st.warning("The model is unsure. Try a clearer photo and consult a doctor.")
+
+            if not CLASS_NAMES:
+                st.warning("Disease names are not set. Fill in CLASS_NAMES in app.py.")
+
+            st.caption("A changing, bleeding, painful or fast-spreading spot needs a doctor "
+                       "promptly, whatever this app says.")
 
     st.markdown("---")
-    st.caption("Built with ❤️ using Streamlit, CNN & Gemini AI")
+    st.caption("Built with Streamlit, your trained model and Gemini AI")
 
 
 if __name__ == "__main__":
